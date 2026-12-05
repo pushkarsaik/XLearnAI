@@ -1,4 +1,7 @@
 __pycache__/
 *.pyc
-.streamlit/
+.streamlit/secrets.toml
 .vscode/
+.venv/
+gradcam_check/
+.pytest_cache/
