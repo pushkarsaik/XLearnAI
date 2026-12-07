@@ -473,6 +473,13 @@ hr {
     transform: scale(0.98);
 }
 
+/* ---------- HOME NAVIGATION ---------- */
+.st-key-home_doubt button,
+.st-key-home_quiz button,
+.st-key-home_feedback button {
+    border: 2px solid #c49d6c !important;
+}
+
 /* ---------- FEATURE CARDS (HOME PAGE) ---------- */
 .feature-wrapper {
     display: flex;
@@ -658,18 +665,18 @@ if st.session_state.page == "home":
     col1, col2 = st.columns(2)
 
     with col1:
-        if st.button("Doubt Solver", use_container_width=True):
+        if st.button("Doubt Solver", key="home_doubt", use_container_width=True):
             st.session_state.page = "doubt_solver"
             log_event("page_view", page="doubt_solver")
             st.rerun()
 
     with col2:
-        if st.button("Quiz Mode", use_container_width=True):
+        if st.button("Quiz Mode", key="home_quiz", use_container_width=True):
             st.session_state.page = "quiz_mode"
             log_event("page_view", page="quiz_mode")
             st.rerun()
 
-    if st.button("Give Feedback", use_container_width=True):
+    if st.button("Give Feedback", key="home_feedback", use_container_width=True):
         st.session_state.page = "feedback"
         log_event("page_view", page="feedback")
         st.rerun()
