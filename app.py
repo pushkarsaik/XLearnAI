@@ -3,15 +3,17 @@ from tensorflow.keras.models import load_model
 import hashlib
 from pathlib import Path
 from PIL import Image
-import random
 import os
 import time
-import math
 
 from gradcam import assess_views, overlay_heatmap, fracture_probability
 from localization import WEIGHTS as locator_path, locate
 from xray_images import pixels
 from feedback import log_event, feedback_form, admin_panel
+from case_library import (
+    ANSWERS, LEVEL_NOTES, LEVELS, QUESTIONS, SPECIALTIES,
+    draw_marks, load_cases, pick_round, point_out,
+)
 
 # =========================================
 # PAGE CONFIG
@@ -36,22 +38,21 @@ checkpoint = Path(__file__).with_name("fracture_grouped.keras")
 model = load_fracture_model(checkpoint, checkpoint.stat().st_mtime_ns)
 
 # =========================================
-# DIFFICULTY SETTINGS
+# QUIZ SETTINGS
+# Difficulty comes from the X-ray itself, not from a timer: every case in cases/
+# is graded by how large and how clear the finding is.
 # =========================================
 
-DIFFICULTY_SETTINGS = {
-    "EASY":   {"total_questions": 5, "timer": 30},
-    "MEDIUM": {"total_questions": 5, "timer": 20},
-    "HARD":   {"total_questions": 5, "timer": 10},
-}
+QUESTIONS_PER_ROUND = 5
 
-DATASET_PATHS = {
-    "fractured":     "dataset/test/fractured",
-    "not_fractured": "dataset/test/not_fractured",
-}
 
-CLASS_MAP = {"Fractured": "fractured", "Normal": "not_fractured"}
-LABELS    = {"fractured": "Fractured", "not_fractured": "Normal"}
+@st.cache_data
+def quiz_cases(modified_ns):
+    return load_cases()
+
+
+CASES_CSV = Path(__file__).with_name("cases") / "cases.csv"
+CASES = quiz_cases(CASES_CSV.stat().st_mtime_ns)
 
 HEATMAP_NOTE = (
     "Educational use only, not for diagnosis. The heatmap shows where the AI "
@@ -68,12 +69,14 @@ DEFAULTS = {
     "question_number":     1,
     "quiz_started":        False,
     "quiz_finished":       False,
-    "current_image":       None,        # Path string or None
-    "actual_class":        None,        # "fractured" | "not_fractured"
+    "round_cases":         [],          # Cases in this round
+    "case":                None,        # The case on screen (see case_library.py)
     "question_start_time": None,        # float (time.time())
     "answer_submitted":    False,       # Blocks duplicate submits
-    "difficulty":          "EASY",      # Persisted across reruns
-    "used_images":         [],          # Avoid repeating images
+    "specialty":           list(SPECIALTIES)[0],
+    "region":              None,        # Body part, orthopaedics only
+    "level":               "easy",
+    "seen_cases":          [],          # Shown this session, so rounds don't repeat
     "quiz_phase":          "question",  # "question" | "review"
     "review":              None,        # What the review screen shows
     "history":             [],          # One entry per answered question
@@ -87,45 +90,27 @@ for key, val in DEFAULTS.items():
 # HELPERS
 # =========================================
 
-def pick_random_image(used: list) -> tuple[str, str, str]:
-    """Return (image_path, actual_class, filename) avoiding recently used images."""
-    actual_class = random.choice(["fractured", "not_fractured"])
-    folder = DATASET_PATHS[actual_class]
-
-    try:
-        all_images = [
-            f for f in os.listdir(folder)
-            if f.lower().endswith((".jpg", ".jpeg", ".png"))
-        ]
-    except FileNotFoundError:
-        st.error(f"Dataset folder not found: {folder}")
-        st.stop()
-
-    if not all_images:
-        st.error(f"No images found in: {folder}")
-        st.stop()
-
-    available = [img for img in all_images if img not in used]
-    if not available:
-        available = all_images
-
-    chosen = random.choice(available)
-    return os.path.join(folder, chosen), actual_class, chosen
+def start_round(specialty, region, level):
+    """Pick this round's cases and show the first one."""
+    reset_quiz()
+    track = SPECIALTIES[specialty]["track"]
+    st.session_state.update(specialty=specialty, region=region, level=level, quiz_started=True)
+    st.session_state.round_cases = pick_round(
+        CASES, track, region, level, QUESTIONS_PER_ROUND, seen=st.session_state.seen_cases)
+    log_event("quiz_start", specialty=specialty, region=region, difficulty=level)
+    load_question()
 
 
-def load_next_question():
-    """Populate session state with a new random question."""
-    path, cls, name = pick_random_image(st.session_state.used_images)
-    st.session_state.current_image       = path
-    st.session_state.actual_class        = cls
+def load_question():
+    """Show the case for the current question number."""
+    case = st.session_state.round_cases[st.session_state.question_number - 1]
+    st.session_state.case                = case
     st.session_state.question_start_time = time.time()
     st.session_state.answer_submitted    = False
     st.session_state.quiz_phase          = "question"
     st.session_state.review              = None
-
-    st.session_state.used_images.append(name)
-    if len(st.session_state.used_images) > 10:
-        st.session_state.used_images.pop(0)
+    if case["file"] not in st.session_state.seen_cases:
+        st.session_state.seen_cases.append(case["file"])
 
 
 def reset_quiz():
@@ -134,69 +119,76 @@ def reset_quiz():
     st.session_state.question_number  = 1
     st.session_state.quiz_started     = False
     st.session_state.quiz_finished    = False
-    st.session_state.current_image    = None
-    st.session_state.actual_class     = None
+    st.session_state.round_cases      = []
+    st.session_state.case             = None
     st.session_state.question_start_time = None
     st.session_state.answer_submitted = False
-    st.session_state.used_images      = []
     st.session_state.quiz_phase       = "question"
     st.session_state.review           = None
     st.session_state.history          = []
 
 
-def get_remaining_time(timer_seconds: int) -> float:
-    """Return seconds remaining for the current question."""
-    if st.session_state.question_start_time is None:
-        return timer_seconds
-    elapsed = time.time() - st.session_state.question_start_time
-    return max(0.0, timer_seconds - elapsed)
-
-
 def record_answer(user_answer, confidence, seconds, review=None, ai_error=None):
-    """Log one answered question. user_answer is "Fractured", "Normal", "Not sure", or None
-    on timeout; seconds is the student's response time, measured when they submitted
-    (it never includes AI processing). Returns True if the answer is correct."""
-    correct = user_answer in CLASS_MAP and CLASS_MAP[user_answer] == st.session_state.actual_class
-
+    """Log one answered question. seconds is the student's own thinking time, measured
+    when they submitted (it never includes AI processing)."""
+    case = st.session_state.case
+    correct = user_answer == case["answer"]
     detail = dict(
-        difficulty=st.session_state.difficulty,
+        specialty=st.session_state.specialty,
+        region=case["region"],
+        difficulty=case["level"],
+        case=case["file"],
         question=st.session_state.question_number,
-        answered=user_answer is not None,
+        answer=user_answer,
         not_sure=user_answer == "Not sure",
         confidence=confidence,
         correct=correct,
         seconds=seconds,
     )
     if review is not None:
-        ai = ai_says_fracture(review)
-        truth = st.session_state.actual_class == "fractured"
-        detail["ai_correct"] = None if ai is None else ai == truth
-        if user_answer in CLASS_MAP and ai is not None:
-            detail["ai_agreed"] = (CLASS_MAP[user_answer] == "fractured") == ai
+        truth = case["answer"] == "Fractured"
+        detail["ai_correct"] = review["found"] == truth
+        if user_answer in ANSWERS["bones"]:
+            detail["ai_agreed"] = (user_answer == "Fractured") == review["found"]
     if ai_error:
         detail["ai_error"] = ai_error
     log_event("quiz_answer", **detail)
-    return correct
 
 
 # =========================================
-# QUIZ: TIMER, AI REVIEW AND FEEDBACK SCREEN
+# QUIZ: AI REVIEW AND FEEDBACK SCREEN
 # =========================================
 
-ANSWER_OPTIONS = ["Fractured", "Normal", "Not sure"]
 CONFIDENCE_LABELS = {1: "1 · Guessing", 2: "2", 3: "3 · Fairly sure", 4: "4", 5: "5 · Certain"}
 
 LOOK_FOR = {
-    "fractured": (
+    "Fractured": (
         "**What to look for:** follow the outer edge of each bone. A fracture shows up as a "
         "break or step in that edge, a dark line running across the bone, or a bone that is "
         "bent or out of line. Small bones near the wrist and ankle hide fractures easily, so "
         "check them one by one."
     ),
-    "not_fractured": (
+    "Normal": (
         "**Why it's normal:** the outer edge of every bone is smooth and unbroken, there is no "
         "dark line crossing a bone, and the joints line up. Growth plates in young patients "
         "and overlapping bones can look like breaks; compare both sides of the joint."
+    ),
+    "Impacted tooth": (
+        "**What to look for:** a tooth that has not come through to the level of its neighbours. "
+        "It often lies tilted or sideways, is partly covered by bone, or is stuck against the "
+        "tooth in front. Wisdom teeth are the most common."
+    ),
+    "Caries": (
+        "**What to look for:** a dark spot or notch in the white outer part of the crown, often "
+        "between two teeth. Caries shows up dark because the tooth has lost mineral there."
+    ),
+    "Deep caries": (
+        "**What to look for:** a larger dark area that reaches far into the crown, close to the "
+        "pulp (the darker space in the middle of the tooth). Ordinary caries stays nearer the surface."
+    ),
+    "Periapical lesion": (
+        "**What to look for:** a dark, rounded area in the bone around the tip of the root, not in "
+        "the crown. Follow each root down to its tip and compare it with the teeth beside it."
     ),
 }
 
@@ -210,20 +202,15 @@ def get_locator():
 
 @st.cache_data(show_spinner=False, max_entries=64)
 def ai_review(image_path, model_version):
-    """Everything the review screen shows about one quiz X-ray. Cached per image."""
+    """Where the outline AI thinks the fracture is. Cached per image."""
     delay = float(os.environ.get("XLEARN_TEST_AI_DELAY", "0") or 0)   # test hook, see run_ai
     if delay:
         time.sleep(delay)
-    img = Image.open(image_path).convert("RGB")
-    prob, cam, result, score_range = assess_views(model, img)
     locator = get_locator()
-    return {
-        "p_fracture": fracture_probability(prob),
-        "result": result,
-        "range": score_range,
-        "heat": overlay_heatmap(img, cam, 0.8),
-        "outline": locate(locator, img) if locator is not None else None,
-    }
+    if locator is None:
+        raise FileNotFoundError(locator_path.name)
+    outline = locate(locator, Image.open(image_path).convert("RGB"))
+    return {"found": outline is not None, "outline": outline}
 
 
 def run_ai(image_path):
@@ -240,32 +227,24 @@ def run_ai(image_path):
             if done < fails:
                 st.session_state._test_ai_failures = done + 1
                 raise RuntimeError("simulated AI failure (XLEARN_TEST_AI_FAIL)")
-        return ai_review(image_path, checkpoint.stat().st_mtime_ns), None
+        version = locator_path.stat().st_mtime_ns if locator_path.exists() else 0
+        return ai_review(image_path, version), None
     except Exception as e:                      # model, file or memory problem
         return None, f"{type(e).__name__}: {e}"[:200]
 
 
-def ai_says_fracture(review):
-    if review["result"].startswith("Fracture suspected"):
-        return True
-    if review["result"].startswith("No fracture"):
-        return False
-    return None   # inconclusive
-
-
 def finish_question(user_answer, confidence, seconds):
-    """End the current question. user_answer None means time ran out.
+    """End the current question.
 
     The answer is scored and saved BEFORE the AI runs, so a slow or failing AI can
     never lose the answer or leave the quiz stuck; the review screen offers a retry."""
     if st.session_state.answer_submitted:
         return
-    correct = user_answer in CLASS_MAP and CLASS_MAP[user_answer] == st.session_state.actual_class
+    case = st.session_state.case
+    correct = user_answer == case["answer"]
     if correct:
         st.session_state.score += 1
     st.session_state.review = {
-        "image": st.session_state.current_image,
-        "actual": st.session_state.actual_class,
         "answer": user_answer,
         "confidence": confidence,
         "correct": correct,
@@ -273,15 +252,18 @@ def finish_question(user_answer, confidence, seconds):
         "ai_error": None,
     }
     st.session_state.history.append({
-        "answer": user_answer or "Time ran out",
+        "answer": user_answer,
         "confidence": confidence,
         "correct": correct,
+        "actual": case["answer"],
     })
     st.session_state.answer_submitted = True
     st.session_state.quiz_phase = "review"
 
-    with st.spinner("Checking the X-ray with the AI..."):
-        review, error = run_ai(st.session_state.current_image)
+    review = error = None
+    if case["track"] == "bones":                 # the AI only knows bone fractures
+        with st.spinner("Checking the X-ray with the AI..."):
+            review, error = run_ai(case["path"])
     st.session_state.review["ai_error"] = error
     record_answer(user_answer, confidence, seconds, review=review, ai_error=error)
 
@@ -289,117 +271,89 @@ def finish_question(user_answer, confidence, seconds):
 def next_question(total_questions):
     if st.session_state.question_number < total_questions:
         st.session_state.question_number += 1
-        load_next_question()
+        load_question()
     else:
         st.session_state.quiz_finished = True
-        log_event("quiz_complete", difficulty=st.session_state.difficulty,
+        log_event("quiz_complete", specialty=st.session_state.specialty,
+                  region=st.session_state.region, difficulty=st.session_state.level,
                   score=st.session_state.score, total=total_questions)
 
 
-def timer_display(timer_seconds):
-    """Countdown drawn by the browser itself, so it ticks smoothly every second no matter
-    how busy the server is. The deadline is fixed per question, so the box isn't reset
-    when the page refreshes (for example when an answer is picked)."""
-    deadline_ms = int((st.session_state.question_start_time + timer_seconds) * 1000)
-    st.components.v1.html(f"""
-    <div id="t" style="background:#17181a;padding:10px 0;border-radius:20px;text-align:center;
-         font-family:-apple-system,Segoe UI,sans-serif;
-         box-shadow:inset 5px 5px 10px #0f0f11,inset -5px -5px 10px #1f2123;">
-      <div style="font-size:10px;color:#a3a5aa;letter-spacing:1px">TIME</div>
-      <div id="v" style="font-size:26px;font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums;color:#c49d6c">{timer_seconds}</div>
-    </div>
-    <script>
-      const end = {deadline_ms}, v = document.getElementById("v");
-      function tick() {{
-        const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-        v.textContent = left;
-        v.style.color = left > 5 ? "#c49d6c" : "#e0605a";
-        if (left > 0) setTimeout(tick, 200);
-      }}
-      tick();
-    </script>""", height=78)
-
-
-@st.fragment(run_every=1)
-def timeout_watch(timer_seconds):
-    """Runs on its own every second (without reloading the page) and ends the question
-    when time is up. Renders nothing."""
-    if st.session_state.quiz_phase != "question" or st.session_state.answer_submitted:
-        return
-    if get_remaining_time(timer_seconds) <= 0:
-        finish_question(None, None, float(timer_seconds))
-        st.rerun()                       # whole page: show the review
+def ai_comparison(case, review):
+    """One honest sentence comparing the AI with the doctors."""
+    if case["answer"] == "Fractured":
+        if review["found"]:
+            return "**The AI** also marked an area on this X-ray. Compare it with the doctors' outline."
+        return "**The AI missed this one.** It marked nothing, but the doctors found a fracture."
+    if review["found"]:
+        return "**The AI was fooled here.** It marked an area, but the doctors found no fracture."
+    return "**The AI** agrees: it marked nothing on this X-ray."
 
 
 def show_review(total_questions):
     r = st.session_state.review
-    review = None
-    if not r["ai_error"]:
-        review, r["ai_error"] = run_ai(r["image"])
-    actual = LABELS[r["actual"]]
+    case = st.session_state.case
+    question = st.session_state.question_number
 
-    if r["answer"] is None:
-        verdict, cls = "Time's up", "verdict-miss"
-    elif r["answer"] == "Not sure":
+    if r["answer"] == "Not sure":
         verdict, cls = "You weren't sure, and that's fine", "verdict-unsure"
     elif r["correct"]:
         verdict, cls = "Correct", "verdict-right"
     else:
         verdict, cls = "Not quite", "verdict-miss"
 
-    yours = r["answer"] or "no answer"
+    yours = r["answer"]
     if r["confidence"]:
         yours += f" (sure: {r['confidence']}/5)"
     st.markdown(
         f"<div class='verdict {cls}'><div class='verdict-title'>{verdict}</div>"
-        f"<div>Correct answer: <b>{actual}</b> · Your answer: {yours}</div></div>",
+        f"<div>Correct answer: <b>{case['answer']}</b> · Your answer: {yours}</div></div>",
         unsafe_allow_html=True,
     )
 
-    if review is None:
+    review = None
+    if case["track"] == "bones" and not r["ai_error"]:
+        review, r["ai_error"] = run_ai(case["path"])
+
+    img = Image.open(case["path"]).convert("RGB")
+    views = {}
+    if case["marks"]:
+        views["Doctors' outline"] = (
+            lambda: draw_marks(img, case["marks"]),
+            "Green outline: drawn by the doctors who labelled this X-ray."
+            if case["track"] == "bones" else
+            "Green outline: the tooth the dental experts labelled with this problem.")
+    if review is not None and review["outline"] is not None:
+        views["AI's outline"] = (
+            lambda: review["outline"],
+            "Orange outline: where the AI thinks the fracture is. It can be wrong.")
+    views["Original"] = (lambda: img, "The X-ray without any marks.")
+
+    show = list(views)[0]
+    if len(views) > 1:
+        show = st.radio("Show", list(views), horizontal=True, key=f"review_view_{question}")
+    draw, caption = views[show]
+    st.image(draw(), width=460)
+    st.caption(caption)
+
+    if review is not None:
+        st.markdown(ai_comparison(case, review))
+    elif r["ai_error"]:
         st.warning(
-            "The AI couldn't analyse this X-ray, so its opinion and the highlighted areas "
-            "aren't available. Your answer is saved. You can try the AI again or carry on."
+            "The AI couldn't analyse this X-ray, so its outline isn't available. Your answer is "
+            "saved. You can try the AI again or carry on."
         )
         st.caption(f"Details: {r['ai_error']}")
-        if st.button("Try the AI again", key=f"retry_ai_{st.session_state.question_number}"):
+        if st.button("Try the AI again", key=f"retry_ai_{question}"):
             with st.spinner("Checking the X-ray with the AI..."):
-                review, error = run_ai(r["image"])
+                review, error = run_ai(case["path"])
             r["ai_error"] = error
             st.rerun()
-    else:
-        ai = ai_says_fracture(review)
-        ai_text = {True: "Fracture suspected", False: "No fracture found",
-                   None: "Inconclusive (its views disagreed)"}[ai]
-        agrees = ai is not None and ai == (r["actual"] == "fractured")
-        st.markdown(
-            f"**AI's opinion:** {ai_text} · fracture score {review['p_fracture']:.0%}"
-            + (" · matches the answer key" if agrees else " · differs from the answer key" if ai is not None else "")
-        )
 
-        choices = []
-        if review["outline"] is not None:
-            choices.append("Likely fracture area")
-        choices += ["Where the AI looked", "Original"]
-        show = st.radio("Show", choices, horizontal=True,
-                        key=f"review_view_{st.session_state.question_number}")
-        img = Image.open(r["image"]).convert("RGB")
-        picture = {"Likely fracture area": review["outline"],
-                   "Where the AI looked": review["heat"],
-                   "Original": img}[show]
-        st.image(picture, width=460)
-        captions = {
-            "Likely fracture area": "Orange outline: area a second AI model, trained on doctors' fracture outlines, marks as likely broken. It can be wrong.",
-            "Where the AI looked": "Warm colours: parts of the X-ray that pushed the AI towards 'fracture'.",
-            "Original": "The X-ray as shown in the question.",
-        }
-        st.caption(captions[show])
-        if review["outline"] is None and r["actual"] == "fractured":
-            st.caption("The outline model didn't mark an area on this one; it finds about 4 in 10 fractures.")
+    st.info(LOOK_FOR[case["answer"]])
+    st.caption(f"Why this is {case['level']}: {case['why']}.")
 
-    st.info(LOOK_FOR[r["actual"]])
-
-    last = st.session_state.question_number >= total_questions
+    last = question >= total_questions
     if st.button("See my results" if last else "Next question", use_container_width=True):
         next_question(total_questions)
         st.rerun()
@@ -626,14 +580,8 @@ div[role="radiogroup"] {
 .step b { color: #c49d6c; display: block; margin-bottom: 4px; }
 @media (max-width: 700px) { .steps, .feature-wrapper { flex-direction: column; } }
 
-/* ---------- QUIZ: TIMER, VERDICT, HELP ---------- */
+/* ---------- QUIZ: VERDICT, HELP ---------- */
 .question-title { color: #d9d6d0 !important; font-weight: 400; }
-.timer-box {
-    background: #17181a; padding: 10px 0; border-radius: 20px; text-align: center;
-    box-shadow: inset 5px 5px 10px #0f0f11, inset -5px -5px 10px #1f2123;
-}
-.timer-label { font-size: 10px; color: #a3a5aa; letter-spacing: 1px; }
-.timer-value { font-size: 26px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .verdict { border-radius: 16px; padding: 14px 18px; margin: 4px 0 16px; color: #e6e3dd; }
 .verdict-title { font-size: 22px; font-weight: 600; margin-bottom: 2px; }
 .verdict-right  { background: #1e3325; border-left: 5px solid #5fbf7a; }
@@ -697,7 +645,7 @@ if st.session_state.page == "home":
         <div class="feature-card">
             <div class="feature-icon"></div>
             <div class="feature-title">Learn from every answer</div>
-            <div class="feature-text">Timed quizzes on real X-rays. After each answer, see the right answer, the fracture area and what to look for.</div>
+            <div class="feature-text">Bone and dental quizzes, graded by how hard the X-ray is to read. After each answer, see what the doctors marked and what to look for.</div>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -831,47 +779,45 @@ elif st.session_state.page == "quiz_mode":
     # ---- Set-up screen (quiz not running) ----
     if not st.session_state.quiz_started:
 
-        difficulty = st.selectbox(
-            "Difficulty",
-            list(DIFFICULTY_SETTINGS.keys()),
-            index=list(DIFFICULTY_SETTINGS.keys()).index(
-                st.session_state.difficulty
-            ),
-            format_func=str.title,
-        )
-        st.session_state.difficulty = difficulty
+        names = list(SPECIALTIES)
+        specialty = st.selectbox("I am practising for", names,
+                                 index=names.index(st.session_state.specialty))
+        info = SPECIALTIES[specialty]
+        st.caption(info["note"])
 
-        settings        = DIFFICULTY_SETTINGS[difficulty]
-        total_questions = settings["total_questions"]
-        timer_seconds   = settings["timer"]
+        region = None
+        if info["regions"]:
+            saved = st.session_state.region
+            region = st.selectbox("Body part", info["regions"],
+                                  index=info["regions"].index(saved) if saved in info["regions"] else 0)
 
-        st.write(f"**{total_questions} questions** · **{timer_seconds} seconds** each")
+        level = st.radio("Difficulty", LEVELS, index=LEVELS.index(st.session_state.level),
+                         format_func=str.title, horizontal=True)
+        st.caption(LEVEL_NOTES[info["track"]][level])
+
+        st.write(f"**{QUESTIONS_PER_ROUND} questions** · take as long as you need")
+        finding = ("is there a fracture, or is it normal?" if info["track"] == "bones"
+                   else "what is wrong with the marked tooth?")
         st.markdown(
             "<div class='how-it-works'>"
             "<b>How it works</b><br>"
-            "1. Look at the X-ray and decide: fractured, normal, or not sure.<br>"
+            f"1. Look at the X-ray and decide: {finding} \"Not sure\" is allowed.<br>"
             "2. Say how sure you are.<br>"
-            "3. After each answer you see the correct answer, where the AI looked, "
-            "the likely fracture area and what to look for next time."
+            "3. After each answer you see the correct answer, what the doctors marked "
+            "and what to look for next time."
             "</div>",
             unsafe_allow_html=True,
         )
 
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button("Start quiz", use_container_width=True):
-            reset_quiz()
-            st.session_state.quiz_started  = True
-            st.session_state.difficulty    = difficulty
-            log_event("quiz_start", difficulty=difficulty)
-            load_next_question()
+            start_round(specialty, region, level)
             st.rerun()
 
     # ---- Quiz running ----
     elif st.session_state.quiz_started and not st.session_state.quiz_finished:
 
-        settings        = DIFFICULTY_SETTINGS[st.session_state.difficulty]
-        total_questions = settings["total_questions"]
-        timer_seconds   = settings["timer"]
+        total_questions = len(st.session_state.round_cases)
 
         st.markdown(
             f'<div class="score-badge">Score: {st.session_state.score} / {total_questions}</div>',
@@ -881,34 +827,28 @@ elif st.session_state.page == "quiz_mode":
         # ================= QUESTION =================
         if st.session_state.quiz_phase == "question":
 
-            col_q, col_timer = st.columns([5, 2])
-            with col_q:
-                st.markdown(
-                    f"<h3 class='question-title'>Question {st.session_state.question_number} of {total_questions}</h3>",
-                    unsafe_allow_html=True,
-                )
-            with col_timer:
-                timer_display(timer_seconds)
-            timeout_watch(timer_seconds)
+            case = st.session_state.case
+            question = st.session_state.question_number
+            st.markdown(
+                f"<h3 class='question-title'>Question {question} of {total_questions}</h3>",
+                unsafe_allow_html=True,
+            )
+            st.caption(f"{case['region']} · {case['level'].title()}")
 
-            try:
-                quiz_img = Image.open(st.session_state.current_image).convert("RGB")
-            except (FileNotFoundError, OSError) as e:
-                st.error(f"Could not open this X-ray: {e}")
-                load_next_question()
-                st.rerun()
-
-            st.image(quiz_img, width=380)
+            quiz_img = Image.open(case["path"]).convert("RGB")
+            if case["track"] == "dental":
+                quiz_img = point_out(quiz_img, case["marks"])
+            st.image(quiz_img, width=460)
 
             user_answer = st.radio(
-                "Is there a fracture in this X-ray?",
-                ANSWER_OPTIONS,
+                QUESTIONS[case["track"]],
+                ANSWERS[case["track"]] + ["Not sure"],
                 index=None,
                 horizontal=True,
-                key=f"answer_q{st.session_state.question_number}",
+                key=f"answer_q{question}",
             )
             confidence = None
-            if user_answer in ("Fractured", "Normal"):
+            if user_answer not in (None, "Not sure"):
                 confidence = st.select_slider(
                     "How sure are you?",
                     options=[1, 2, 3, 4, 5],
@@ -934,8 +874,7 @@ elif st.session_state.page == "quiz_mode":
     # ---- Quiz finished ----
     elif st.session_state.quiz_finished:
 
-        settings        = DIFFICULTY_SETTINGS[st.session_state.difficulty]
-        total_questions = settings["total_questions"]
+        total_questions = len(st.session_state.round_cases)
         score           = st.session_state.score
         pct             = score / total_questions if total_questions else 0
 
@@ -954,6 +893,7 @@ elif st.session_state.page == "quiz_mode":
                 <div class="final-score-number">{score}</div>
                 <div class="final-score-label">correct out of {total_questions}</div>
                 <div class="final-grade">{grade}</div>
+                <div class="final-score-label">{st.session_state.specialty} · {st.session_state.level.title()}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -970,7 +910,8 @@ elif st.session_state.page == "quiz_mode":
             lines.append(f"You chose **Not sure** {len(unsure)} time(s). Those cases are good ones to revise.")
         missed = [h for h in history if not h["correct"] and h["answer"] != "Not sure"]
         if missed:
-            lines.append(f"You got **{len(missed)}** wrong. The 'What to look for' tips on those questions are worth a second read.")
+            kinds = ", ".join(sorted({h["actual"].lower() for h in missed}))
+            lines.append(f"You got **{len(missed)}** wrong. Revise: {kinds}.")
         if lines:
             st.markdown("#### Your round in numbers")
             for line in lines:

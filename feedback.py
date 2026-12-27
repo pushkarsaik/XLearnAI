@@ -148,6 +148,13 @@ def admin_panel():
             d = pd.DataFrame(qa["detail"].apply(json.loads).tolist())
             if "correct" in d:
                 st.metric("Quiz accuracy", f"{d['correct'].astype(float).mean():.0%}")
+            if "correct" in d and "case" in d:      # image-graded quiz only
+                graded = d[d["case"].notna()]
+                levels = graded.groupby("difficulty")["correct"].agg(["count", "mean"])
+                levels = levels.reindex([v for v in ("easy", "medium", "hard") if v in levels.index])
+                levels["mean"] = (levels["mean"].astype(float) * 100).round().astype(int).astype(str) + "%"
+                st.write("Correct answers by level (easy should be highest)")
+                st.table(levels.rename(columns={"count": "Answers", "mean": "Correct"}))
             if "ai_agreed" in d:
                 st.metric("Student-AI agreement", f"{d['ai_agreed'].astype(float).mean():.0%}")
 
