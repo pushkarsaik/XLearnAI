@@ -7,7 +7,10 @@ import os
 import time
 
 from gradcam import assess_views, overlay_heatmap, fracture_probability
-from localization import WEIGHTS as locator_path, locate
+from localization import WEIGHTS as locator_path, locate, paint_mask, predict_mask
+from fracture_explanation import (
+    GUIDANCE_SOURCE, VISUAL_CHECKS, classifier_evidence, lossless_png, primary_region,
+)
 from xray_images import pixels
 from feedback import log_event, feedback_form, admin_panel
 from case_library import (
@@ -44,6 +47,7 @@ model = load_fracture_model(checkpoint, checkpoint.stat().st_mtime_ns)
 # =========================================
 
 QUESTIONS_PER_ROUND = 5
+QUESTION_SECONDS = 30
 
 
 @st.cache_data
@@ -97,7 +101,8 @@ def start_round(specialty, region, level):
     st.session_state.update(specialty=specialty, region=region, level=level, quiz_started=True)
     st.session_state.round_cases = pick_round(
         CASES, track, region, level, QUESTIONS_PER_ROUND, seen=st.session_state.seen_cases)
-    log_event("quiz_start", specialty=specialty, region=region, difficulty=level)
+    log_event("quiz_start", specialty=specialty, region=region, difficulty=level,
+              time_limit=QUESTION_SECONDS)
     load_question()
 
 
@@ -140,6 +145,9 @@ def record_answer(user_answer, confidence, seconds, review=None, ai_error=None):
         case=case["file"],
         question=st.session_state.question_number,
         answer=user_answer,
+        answered=user_answer is not None,
+        timed_out=user_answer is None,
+        time_limit=QUESTION_SECONDS,
         not_sure=user_answer == "Not sure",
         confidence=confidence,
         correct=correct,
@@ -200,6 +208,57 @@ def get_locator():
     return load_fracture_model(locator_path, locator_path.stat().st_mtime_ns)
 
 
+def upload_localization(image, upload_key):
+    """Share one localization result between the upload overlay and explanation."""
+    if not locator_path.exists():
+        return None, "The localization checkpoint is unavailable."
+    key = ("single-primary-area-v1", upload_key, locator_path.stat().st_mtime_ns)
+    if st.session_state.get("ds_localization_key") != key:
+        try:
+            mask, scores = predict_mask(get_locator(), image, return_scores=True)
+            mask, regions = primary_region(mask, scores)
+            st.session_state.ds_localization = {
+                "overlay": paint_mask(image, mask),
+                "regions": regions,
+            }
+            st.session_state.ds_localization_key = key
+        except Exception:
+            return None, "The region model could not analyse this image. You can retry by rerunning the analysis."
+    return st.session_state.ds_localization, None
+
+
+def show_upload_explanation(image, localization, score_range, error):
+    st.subheader("Where and why: inspect the finding")
+    low, high = score_range
+    st.write(classifier_evidence(low, high))
+    st.caption(
+        "This explains the model outputs. The models do not identify the bone name, "
+        "fracture type or individual X-ray signs."
+    )
+    regions = localization["regions"] if localization else []
+    st.markdown("**Where to look**")
+    if error:
+        st.info(error)
+        if st.button("Retry region analysis"):
+            st.rerun()
+    elif not regions:
+        st.info("No area passed the region model's threshold. A fracture can still be present; no location can be supplied from this result.")
+    else:
+        region = regions[0]
+        st.write(f"**Highlighted area:** {region['position']} of the displayed image.")
+        st.caption("One primary area is displayed, selected by the outline model's strongest average response. It is not a confirmed fracture location.")
+        if high < .5:
+            st.info("The models disagree: the classifier stayed below its fracture threshold, but the region model highlighted an area.")
+        st.caption("Left and right refer to the displayed image, not the patient's anatomical side. Exact bone and injury location need expert confirmation.")
+
+    st.markdown("**Visual signs to check**")
+    st.write("Inspect the bone edge, fracture lines and alignment. These are general teaching points; the AI does not verify individual signs in this upload.")
+    for title, description in VISUAL_CHECKS:
+        st.markdown(f"- **{title}:** {description}")
+    st.caption(f"[Visual inspection guide — Radiology Masterclass]({GUIDANCE_SOURCE})")
+    st.caption("A heatmap or orange outline alone does not establish a fracture. Confirmation requires interpretation of the full study and clinical context.")
+
+
 @st.cache_data(show_spinner=False, max_entries=64)
 def ai_review(image_path, model_version):
     """Where the outline AI thinks the fracture is. Cached per image."""
@@ -233,13 +292,17 @@ def run_ai(image_path):
         return None, f"{type(e).__name__}: {e}"[:200]
 
 
-def finish_question(user_answer, confidence, seconds):
+def finish_question(user_answer, confidence):
     """End the current question.
 
     The answer is scored and saved BEFORE the AI runs, so a slow or failing AI can
     never lose the answer or leave the quiz stuck; the review screen offers a retry."""
     if st.session_state.answer_submitted:
         return
+    elapsed = max(0., time.time() - st.session_state.question_start_time)
+    if elapsed >= QUESTION_SECONDS:
+        user_answer, confidence = None, None
+    seconds = float(QUESTION_SECONDS) if user_answer is None else round(elapsed, 1)
     case = st.session_state.case
     correct = user_answer == case["answer"]
     if correct:
@@ -252,7 +315,7 @@ def finish_question(user_answer, confidence, seconds):
         "ai_error": None,
     }
     st.session_state.history.append({
-        "answer": user_answer,
+        "answer": user_answer or "Time ran out",
         "confidence": confidence,
         "correct": correct,
         "actual": case["answer"],
@@ -290,19 +353,57 @@ def ai_comparison(case, review):
     return "**The AI** agrees: it marked nothing on this X-ray."
 
 
+def remaining_seconds():
+    return max(0., QUESTION_SECONDS - (time.time() - st.session_state.question_start_time))
+
+
+def timer_display():
+    """Browser countdown uses the same fixed question deadline as the server."""
+    remaining_ms = int(remaining_seconds() * 1000)
+    st.components.v1.html(f"""
+    <div style="background:#17181a;padding:10px 0;border-radius:20px;text-align:center;
+         font-family:-apple-system,Segoe UI,sans-serif;
+         box-shadow:inset 5px 5px 10px #0f0f11,inset -5px -5px 10px #1f2123;">
+      <div style="font-size:10px;color:#a3a5aa;letter-spacing:1px">TIME LEFT</div>
+      <div id="v" role="timer" style="font-size:26px;font-weight:600;color:#c49d6c">30s</div>
+    </div>
+    <script>
+      const end = performance.now() + {remaining_ms}, v = document.getElementById("v");
+      function tick() {{
+        const left = Math.max(0, Math.ceil((end - performance.now()) / 1000));
+        v.textContent = left + "s";
+        v.style.color = left > 5 ? "#c49d6c" : "#e0605a";
+        if (left > 0) setTimeout(tick, 200);
+      }}
+      tick();
+    </script>""", height=78)
+
+
+@st.fragment(run_every=1)
+def timeout_watch():
+    """Expire idle questions without reloading the whole page every second."""
+    if (st.session_state.page == "quiz_mode" and st.session_state.quiz_started
+            and not st.session_state.quiz_finished and st.session_state.quiz_phase == "question"
+            and not st.session_state.answer_submitted and remaining_seconds() <= 0):
+        finish_question(None, None)
+        st.rerun()
+
+
 def show_review(total_questions):
     r = st.session_state.review
     case = st.session_state.case
     question = st.session_state.question_number
 
-    if r["answer"] == "Not sure":
+    if r["answer"] is None:
+        verdict, cls = "Time's up", "verdict-miss"
+    elif r["answer"] == "Not sure":
         verdict, cls = "You weren't sure, and that's fine", "verdict-unsure"
     elif r["correct"]:
         verdict, cls = "Correct", "verdict-right"
     else:
         verdict, cls = "Not quite", "verdict-miss"
 
-    yours = r["answer"]
+    yours = r["answer"] or "no answer before the 30-second limit"
     if r["confidence"]:
         yours += f" (sure: {r['confidence']}/5)"
     st.markdown(
@@ -707,34 +808,29 @@ elif st.session_state.page == "doubt_solver":
             )
         prob = st.session_state.ds_prob
         cam  = st.session_state.ds_cam
+        localization, localization_error = upload_localization(img, upload_key)
 
-        view = st.radio("Show", ["Original", "Likely fracture area (experimental)", "Where the AI looked"], horizontal=True)
+        view = st.radio("Show", ["Original", "Highlighted area (experimental)", "Where the AI looked"], horizontal=True)
         if view == "Original":
-            st.image(img, caption="Original upload", use_container_width=True)
+            st.image(img, caption="Original upload", width=min(img.width, 720))
         elif view == "Where the AI looked":
             strength = st.slider("Heatmap intensity", 0.3, 1.0, 0.8, 0.05)
             c1, c2 = st.columns(2)
-            c1.image(img, caption="Original", use_container_width=True)
-            c2.image(overlay_heatmap(img, cam, strength), caption="Warm colours pushed the AI towards 'fracture'", use_container_width=True)
-        elif locator_path.exists():
-            locator_version = locator_path.stat().st_mtime_ns
-            locator = load_fracture_model(locator_path, locator_version)
-            loc_key = (upload_key, locator_version)
-            if st.session_state.get("loc_key") != loc_key:
-                st.session_state.loc_overlay = locate(locator, img)
-                st.session_state.loc_key = loc_key
-            overlay = st.session_state.loc_overlay
+            c1.image(img, caption="Original", width=min(img.width, 340))
+            c2.image(overlay_heatmap(img, cam, strength), caption="Warm colours pushed the AI towards 'fracture'", width=min(img.width, 340))
+        elif localization is not None:
+            overlay = localization["overlay"]
             if overlay is None:
-                st.image(img, caption="Original", use_container_width=True)
+                st.image(img, caption="Original", width=min(img.width, 720))
                 st.info("No region met the localization threshold. A fracture can still be present.")
             else:
                 c1, c2 = st.columns(2)
-                c1.image(img, caption="Original", use_container_width=True)
-                c2.image(overlay, caption="Orange outline: likely fracture area", use_container_width=True)
+                c1.image(img, caption="Original", width=min(img.width, 340))
+                c2.image(overlay, caption="Orange outline: primary model-highlighted area", width=min(img.width, 340))
             st.caption("An independent model trained on expert fracture outlines generates this overlay. It can miss breaks or mark healthy areas.")
         else:
-            st.image(img, caption="Original", use_container_width=True)
-            st.info("The localization checkpoint is unavailable.")
+            st.image(img, caption="Original", width=min(img.width, 720))
+            st.info(localization_error)
 
         st.markdown("---")
 
@@ -746,6 +842,15 @@ elif st.session_state.page == "doubt_solver":
             st.caption(HEATMAP_NOTE)
         else:
             st.caption("Learning tool, not for diagnosis. The score comes from the whole-image model.")
+        st.markdown("---")
+        show_upload_explanation(img, localization, (low, high), localization_error)
+        st.caption("Previews retain the full image and do not enlarge small uploads. Download the original-resolution PNGs for detailed inspection.")
+        downloads = st.columns(2)
+        downloads[0].download_button("Download original-resolution image", lossless_png(img),
+                                     "xray-original.png", "image/png")
+        if localization is not None and localization["overlay"] is not None:
+            downloads[1].download_button("Download full-resolution highlight", lossless_png(localization["overlay"]),
+                                         "xray-highlight.png", "image/png")
         if st.checkbox("Show what the AI actually sees (labels removed, 128 × 128)"):
             st.image(pixels(img)[:, :, 0], caption="128 × 128 grayscale image used for prediction", width=256)
 
@@ -795,7 +900,7 @@ elif st.session_state.page == "quiz_mode":
                          format_func=str.title, horizontal=True)
         st.caption(LEVEL_NOTES[info["track"]][level])
 
-        st.write(f"**{QUESTIONS_PER_ROUND} questions** · take as long as you need")
+        st.write(f"**{QUESTIONS_PER_ROUND} questions** · **{QUESTION_SECONDS} seconds** each")
         finding = ("is there a fracture, or is it normal?" if info["track"] == "bones"
                    else "what is wrong with the marked tooth?")
         st.markdown(
@@ -829,10 +934,15 @@ elif st.session_state.page == "quiz_mode":
 
             case = st.session_state.case
             question = st.session_state.question_number
-            st.markdown(
-                f"<h3 class='question-title'>Question {question} of {total_questions}</h3>",
-                unsafe_allow_html=True,
-            )
+            title, timer = st.columns([5, 2])
+            with title:
+                st.markdown(
+                    f"<h3 class='question-title'>Question {question} of {total_questions}</h3>",
+                    unsafe_allow_html=True,
+                )
+            with timer:
+                timer_display()
+            timeout_watch()
             st.caption(f"{case['region']} · {case['level'].title()}")
 
             quiz_img = Image.open(case["path"]).convert("RGB")
@@ -863,8 +973,7 @@ elif st.session_state.page == "quiz_mode":
                 use_container_width=True,
                 disabled=user_answer is None or st.session_state.answer_submitted,
             ):
-                seconds = round(time.time() - st.session_state.question_start_time, 1)
-                finish_question(user_answer, confidence, seconds)
+                finish_question(user_answer, confidence)
                 st.rerun()
 
         # ================= REVIEW =================
@@ -908,7 +1017,10 @@ elif st.session_state.page == "quiz_mode":
             lines.append(f"When you felt sure (4–5), you were right **{right} of {len(sure)}** times.")
         if unsure:
             lines.append(f"You chose **Not sure** {len(unsure)} time(s). Those cases are good ones to revise.")
-        missed = [h for h in history if not h["correct"] and h["answer"] != "Not sure"]
+        timed_out = [h for h in history if h["answer"] == "Time ran out"]
+        if timed_out:
+            lines.append(f"Time ran out on **{len(timed_out)}** question(s). Each question allows {QUESTION_SECONDS} seconds.")
+        missed = [h for h in history if not h["correct"] and h["answer"] not in ("Not sure", "Time ran out")]
         if missed:
             kinds = ", ".join(sorted({h["actual"].lower() for h in missed}))
             lines.append(f"You got **{len(missed)}** wrong. Revise: {kinds}.")
