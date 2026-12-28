@@ -4,6 +4,13 @@ Deploy `app.py` with Python **3.13** in Advanced settings. `runtime.txt` documen
 the local version; Community Cloud's Python selector controls its runtime.
 Install dependencies from `requirements.txt`.
 
+Streamlit 1.57.0 is paired with the tested Starlette 1.1.0. A fresh cloud install
+otherwise resolves a newer Starlette whose response protocol is incompatible
+with this Streamlit media middleware, breaking images and static-file responses.
+Run `tests/test_media_delivery.py` when upgrading either server package; it checks
+header ordering and complete image delivery with and without gzip, including
+responses large enough to stream in several chunks.
+
 ## Create the storage connection
 
 1. Create a private Google spreadsheet named **XLearnAI Feedback** in your own account.

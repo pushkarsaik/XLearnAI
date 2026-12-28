@@ -1,4 +1,6 @@
 streamlit==1.57.0
+# Streamlit 1.57's media middleware requires this tested response protocol.
+starlette==1.1.0
 tensorflow==2.21.0
 keras==3.14.1
 numpy==2.3.5
