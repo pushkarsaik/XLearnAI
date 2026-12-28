@@ -38,6 +38,7 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "LOG_DIR", str(tmp_path))
     monkeypatch.setattr(feedback, "EVENTS_CSV", str(tmp_path / "events.csv"))
     monkeypatch.setattr(feedback, "FEEDBACK_CSV", str(tmp_path / "feedback.csv"))
+    monkeypatch.setattr(feedback.sheet_storage, "settings", lambda: {"backend": "local"})
     monkeypatch.delenv("XLEARN_TEST_AI_DELAY", raising=False)
     monkeypatch.delenv("XLEARN_TEST_AI_FAIL", raising=False)
 
