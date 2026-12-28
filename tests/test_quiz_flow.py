@@ -258,3 +258,19 @@ def test_full_round_reaches_results(app):
         click(app, "See my results" if n == 4 else "Next question")
     assert app.session_state.quiz_finished and app.session_state.score == 5
     assert "Excellent" in page_text(app)
+
+
+def scrolls_to_top(app):
+    return any("scrollTop" in getattr(e.proto, "srcdoc", "") for e in app.get("iframe"))
+
+
+def test_each_new_screen_starts_at_the_top(app, monkeypatch):
+    """The verdict and the score used to open above the visible part of the page."""
+    monkeypatch.setenv("XLEARN_TEST_AI_FAIL", "99")
+    assert scrolls_to_top(app)                                    # question 1 just opened
+    app.radio[0].set_value(app.session_state.case["answer"]).run()
+    assert not scrolls_to_top(app)                                # same screen: leave it alone
+    click(app, "Check answer")
+    assert scrolls_to_top(app)                                    # verdict
+    click(app, "Next question")
+    assert scrolls_to_top(app)                                    # question 2

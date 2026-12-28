@@ -11,7 +11,7 @@ from localization import WEIGHTS as locator_path, locate, paint_mask, predict_ma
 from fracture_explanation import (
     GUIDANCE_SOURCE, VISUAL_CHECKS, classifier_evidence, lossless_png, primary_region,
 )
-from xray_images import pixels
+from xray_images import open_upload, pixels
 from feedback import log_event, feedback_form, admin_panel
 from case_library import (
     ANSWERS, LEVEL_NOTES, LEVELS, QUESTIONS, SPECIALTIES,
@@ -459,6 +459,27 @@ def show_review(total_questions):
         next_question(total_questions)
         st.rerun()
 
+def show_new_screen_from_top():
+    """Start each new screen at its top.
+
+    Streamlit keeps the old scroll position, so after a click on a button low on the page
+    the verdict or the final score would open out of sight. Reruns on the same screen
+    (picking an answer, switching the outline) are left where the student scrolled to."""
+    state = st.session_state
+    screen = f"{state.page}-{state.quiz_started}-{state.quiz_finished}-{state.question_number}-{state.quiz_phase}"
+    if state.get("shown_screen", "home-False-False-1-question") == screen:
+        return
+    state.shown_screen = screen
+    st.components.v1.html(f"""<script>
+      /* {screen} */
+      const page = window.parent.document;
+      const main = page.querySelector('[data-testid="stMain"]');
+      const badge = page.querySelector('.score-badge');     // quiz running: skip the page header
+      if (main) main.scrollTop = badge
+        ? main.scrollTop + badge.getBoundingClientRect().top - main.getBoundingClientRect().top - 16
+        : 0;
+    </script>""", height=0)
+
 # =========================================
 # CUSTOM CSS - NEUMORPHIC DARK & GOLD
 # =========================================
@@ -787,9 +808,11 @@ elif st.session_state.page == "doubt_solver":
         "X-ray image (JPG or PNG)", type=["jpg", "jpeg", "png"]
     )
 
-    if uploaded_file is not None:
+    img, problem = open_upload(uploaded_file) if uploaded_file is not None else (None, None)
+    if problem:
+        st.error(problem)
 
-        img = Image.open(uploaded_file).convert("RGB")
+    if img is not None:
 
         # One forward/backward pass gives both the prediction and the heat map.
         # Cached per upload so the slider/toggle don't re-run the model.
@@ -1045,6 +1068,8 @@ elif st.session_state.page == "quiz_mode":
                 reset_quiz()
                 st.session_state.page = "home"
                 st.rerun()
+
+show_new_screen_from_top()
 
 # Team-only analytics: open the app with ?admin=1 (needs ADMIN_PASSWORD in secrets)
 admin_panel()
