@@ -1,7 +1,7 @@
 """Shared grayscale input and conservative background-marker removal."""
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 SIZE = 128
 
@@ -30,3 +30,33 @@ def clean_image(image):
 
 def pixels(image):
     return np.asarray(clean_image(image).resize((SIZE, SIZE), Image.Resampling.BILINEAR))[..., None]
+
+
+MIN_SIDE = 64
+UNREADABLE = ("This file couldn't be opened as an image. It may be damaged or only partly "
+              "downloaded. Please try another JPG or PNG.")
+
+
+def open_upload(file):
+    """Read an uploaded X-ray. Returns (RGB image, None) or (None, message for the user).
+
+    X-ray software often exports 16-bit PNGs. Pillow clips those to white when it converts
+    them to RGB, which hid the bones and made fractures score as normal, so the full
+    brightness range is scaled to 8 bits first. Phone photos are turned the right way up."""
+    try:
+        image = Image.open(file)
+        image.load()
+        image = ImageOps.exif_transpose(image)
+        if image.mode.startswith("I") or image.mode == "F":
+            values = np.asarray(image, dtype="float32")
+            low, high = float(values.min()), float(values.max())
+            image = Image.fromarray(((values - low) * (255 / max(high - low, 1e-6))).round().astype("uint8"))
+        elif "A" in image.getbands() or "transparency" in image.info:
+            image = image.convert("RGBA")
+            image = Image.alpha_composite(Image.new("RGBA", image.size, "black"), image)
+        image = image.convert("RGB")
+    except Exception:                       # damaged file, not an image, or far too large
+        return None, UNREADABLE
+    if min(image.size) < MIN_SIDE:
+        return None, f"This image is too small to read ({image.width} × {image.height} pixels). Please upload a larger one."
+    return image, None
