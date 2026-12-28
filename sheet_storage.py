@@ -3,6 +3,7 @@ import threading
 import uuid
 
 import streamlit as st
+from timestamps import as_ist_timestamp
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -43,6 +44,8 @@ class SheetStore:
 
     def append(self, title, columns, row, record_id=None):
         with self.lock:
+            if row.get("timestamp"):
+                row = {**row, "timestamp": as_ist_timestamp(row["timestamp"])}
             tab = self.worksheet(title, columns)
             # A stable feedback ID makes a retry safe after an ambiguous timeout.
             # This app targets one Streamlit process; Sheets is not a transactional DB.

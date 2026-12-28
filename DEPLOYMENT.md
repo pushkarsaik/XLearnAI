@@ -28,6 +28,10 @@ responses large enough to stream in several chunks.
 Only the Sheets API scope is requested. The app stores anonymous session IDs,
 timestamps, quiz/prediction events, ratings and written feedback. It does not
 upload X-ray images. User text is appended as RAW values, not formulas.
+All new record timestamps use Indian Standard Time with an explicit `+05:30`
+offset. Converting existing UTC timestamps changes their displayed timezone,
+not the actual submission instant. The Google spreadsheet timezone is also set
+to `Asia/Kolkata`.
 
 ## Publish
 

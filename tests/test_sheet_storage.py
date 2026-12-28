@@ -56,7 +56,7 @@ def test_initializes_tabs_uses_raw_text_and_retries_without_duplicates():
     row = {"timestamp": "2026-12-28T10:00:00+00:00", "comment": "=not_a_formula()"}
     store.append("feedback", columns, row, record_id="stable-id")
     store.append("feedback", columns, row, record_id="stable-id")
-    assert book.tabs["feedback"].rows == [columns + ["record_id"], list(row.values()) + ["stable-id"]]
+    assert book.tabs["feedback"].rows == [columns + ["record_id"], ["2026-12-28T15:30:00+05:30", row["comment"], "stable-id"]]
     assert book.tabs["feedback"].options == [{"value_input_option": "RAW"}]
     assert store.read("feedback", columns)[0]["comment"] == "=not_a_formula()"
 
@@ -90,11 +90,12 @@ def test_cloud_write_and_read_use_the_remote_tabs(monkeypatch):
     store = sheet_storage.SheetStore(Book())
     monkeypatch.setattr(feedback.sheet_storage, "settings", lambda: {"backend": "google_sheets"})
     monkeypatch.setattr(feedback.sheet_storage, "configured_store", lambda config: store)
-    row = dict(zip(feedback.EVENT_COLS, ["timestamp", "sid", "quiz_answer", '{"correct":true}']))
+    row = dict(zip(feedback.EVENT_COLS, ["2026-12-28T10:00:00+00:00", "sid", "quiz_answer", '{"correct":true}']))
     assert feedback._append(feedback.EVENTS_CSV, feedback.EVENT_COLS, row)
     frame = feedback._read(feedback.EVENTS_CSV, feedback.EVENT_COLS)
     assert frame.iloc[0]["detail"] == '{"correct":true}'
     assert frame.iloc[0]["record_id"]
+    assert frame.iloc[0]["timestamp"] == "2026-12-28T15:30:00+05:30"
 
 
 def test_failed_feedback_form_can_retry_same_submission(tmp_path, monkeypatch):

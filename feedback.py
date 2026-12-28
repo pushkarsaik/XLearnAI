@@ -15,11 +15,12 @@ import logging
 import os
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 
 import pandas as pd
 import streamlit as st
 import sheet_storage
+from timestamps import IST, as_ist_timestamp
 
 LOG_DIR = os.environ.get("XLEARN_LOG_DIR", "logs")
 EVENTS_CSV = os.path.join(LOG_DIR, "events.csv")
@@ -41,11 +42,13 @@ def session_id():
 
 
 def _now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(IST).isoformat(timespec="seconds")
 
 
 def _append(path, cols, row, record_id=None):
     try:
+        if row.get("timestamp"):
+            row = {**row, "timestamp": as_ist_timestamp(row["timestamp"])}
         config = sheet_storage.settings()
         if config["backend"] == "google_sheets":
             title = "events" if path == EVENTS_CSV else "feedback"
@@ -173,6 +176,7 @@ def admin_panel():
 
         st.metric("Sessions logged", ev["session_id"].nunique() if not ev.empty else 0)
         st.metric("Feedback responses", len(fb))
+        st.caption("Record timestamps use Indian Standard Time (IST, UTC+05:30).")
 
         if not fb.empty:
             for col, label in [("ease_of_use", "Ease of use"),
