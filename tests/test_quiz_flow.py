@@ -8,7 +8,10 @@ Run from the XLearnAI folder:
 What is covered (from the PR #2 review):
   * submitting an answer opens the review screen and logs the answer once
   * the logged response time is measured at submit, not after AI processing
-  * a timeout ends the question, logs answered=False and the time limit
+  * there is no time limit: a slow answer still counts
+  * a round keeps to the chosen level, body part and specialty, with no repeats
+  * harder levels really do contain smaller, fainter fractures
+  * the dental quiz asks dental questions and never uses the bone AI
   * if the AI fails, the answer is kept, the quiz is not stuck, retry works,
     and the student can carry on without the AI
 """
@@ -23,6 +26,7 @@ from streamlit.testing.v1 import AppTest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+import case_library  # noqa: E402
 import feedback  # noqa: E402  (the app's own logger; we point it at a temp folder)
 
 
@@ -62,8 +66,8 @@ def page_text(at):
     return "\n".join(str(p) for p in parts)
 
 
-def answer(at, choice, confidence=None):
-    radio = [r for r in at.radio if r.label == "Is there a fracture in this X-ray?"][0]
+def answer(at, choice, confidence=None, question=case_library.QUESTIONS["bones"]):
+    radio = [r for r in at.radio if r.label == question][0]
     radio.set_value(choice).run()
     if confidence is not None:
         at.select_slider[0].set_value(confidence).run()
@@ -87,11 +91,11 @@ def test_submit_opens_review_and_logs_once(app):
     assert app.session_state.quiz_phase == "review"
     text = page_text(app)
     assert "Correct answer:" in text
-    assert "AI's opinion" in text
+    assert "**The AI" in text
 
     logged = answers_logged(app)
     assert len(logged) == 1
-    assert logged[0]["answered"] is True and logged[0]["confidence"] == 4
+    assert logged[0]["answer"] == "Fractured" and logged[0]["confidence"] == 4
     assert "ai_correct" in logged[0] and "ai_error" not in logged[0]
 
     # extra reruns on the review screen must not log or score the answer again
@@ -115,19 +119,14 @@ def test_response_time_excludes_ai_processing(app, monkeypatch):
     assert logged["seconds"] < 3.5, f"logged {logged['seconds']} s, AI time leaked into it"
 
 
-def test_timeout_ends_question(app):
-    limit = 30                                         # EASY
-    app.session_state.question_start_time = time.time() - (limit + 1)
+def test_no_time_limit(app):
+    app.session_state.question_start_time = time.time() - 600      # ten minutes later
     app.run()
-    assert not app.exception, app.exception
-
-    assert app.session_state.quiz_phase == "review"
-    assert "Time's up" in page_text(app)
-    logged = answers_logged(app)
-    assert len(logged) == 1
-    assert logged[0]["answered"] is False
-    assert logged[0]["seconds"] == limit
-    assert app.session_state.history[-1]["answer"] == "Time ran out"
+    assert app.session_state.quiz_phase == "question"
+    answer(app, app.session_state.case["answer"], confidence=3)
+    click(app, "Check answer")
+    logged = answers_logged(app)[0]
+    assert logged["correct"] is True and logged["seconds"] >= 600
 
 
 def test_ai_failure_keeps_answer_and_retry_works(app, monkeypatch):
@@ -147,7 +146,7 @@ def test_ai_failure_keeps_answer_and_retry_works(app, monkeypatch):
 
     # retry succeeds and shows the AI's opinion; nothing is logged twice
     click(app, "Try the AI again")
-    assert "AI's opinion" in page_text(app)
+    assert "**The AI" in page_text(app)
     assert len(answers_logged(app)) == 1
 
 
@@ -161,3 +160,71 @@ def test_ai_failure_student_can_continue(app, monkeypatch):
     assert "Question 2 of 5" in page_text(app)
     assert app.session_state.quiz_phase == "question"
     assert app.session_state.answer_submitted is False
+
+
+# ------------------------------------------------------- the graded case library
+CASES = case_library.load_cases()
+
+
+def test_every_case_is_usable():
+    assert len({c["file"] for c in CASES}) == len(CASES)
+    for c in CASES:
+        assert os.path.exists(c["path"]), c["file"]
+        assert c["level"] in case_library.LEVELS and c["why"]
+        assert c["answer"] in case_library.ANSWERS[c["track"]]
+        assert bool(c["marks"]) == (c["answer"] != "Normal"), c["file"]
+
+
+def test_levels_follow_the_image():
+    """Typical fracture outline must shrink from easy to medium to hard, in every body part."""
+    import cv2
+    import numpy as np
+    for region in case_library.SPECIALTIES["Orthopaedics"]["regions"]:
+        sizes = [np.median([
+            sum(cv2.contourArea(np.array(m, dtype="float32")) for m in c["marks"])
+            for c in CASES if c["region"] == region and c["level"] == level and c["marks"]
+        ]) for level in case_library.LEVELS]
+        assert sizes[0] > sizes[1] > sizes[2], (region, sizes)
+
+
+def test_every_round_is_full_balanced_and_on_level():
+    for name, info in case_library.SPECIALTIES.items():
+        for region in info["regions"] or [None]:
+            for level in case_library.LEVELS:
+                got = case_library.pick_round(CASES, info["track"], region, level, 5)
+                assert len({c["file"] for c in got}) == 5
+                assert {c["level"] for c in got} == {level}
+                assert region is None or {c["region"] for c in got} == {region}
+                assert len({c["answer"] for c in got}) >= 2
+
+
+def test_second_round_shows_new_cases():
+    first = case_library.pick_round(CASES, "dental", None, "hard", 5)
+    seen = {c["file"] for c in first}
+    second = case_library.pick_round(CASES, "dental", None, "hard", 5, seen=seen)
+    assert not seen & {c["file"] for c in second}
+
+
+def test_dental_quiz_never_uses_the_bone_ai(app, monkeypatch):
+    monkeypatch.setenv("XLEARN_TEST_AI_FAIL", "99")   # would show a warning if the AI ran
+    click(app, "Return")
+    click(app, "Quiz Mode")
+    app.selectbox[0].set_value("Dentistry").run()
+    app.radio[0].set_value("hard").run()
+    click(app, "Start quiz")
+    case = app.session_state.case
+    assert case["track"] == "dental" and case["level"] == "hard"
+    answer(app, case["answer"], confidence=4, question=case_library.QUESTIONS["dental"])
+    click(app, "Check answer")
+    text = page_text(app)
+    assert "Correct" in text and "couldn't analyse" not in text and "The AI" not in text
+    assert answers_logged(app)[-1]["specialty"] == "Dentistry"
+
+
+def test_full_round_reaches_results(app):
+    for n in range(5):
+        answer(app, app.session_state.case["answer"], confidence=5)
+        click(app, "Check answer")
+        click(app, "See my results" if n == 4 else "Next question")
+    assert app.session_state.quiz_finished and app.session_state.score == 5
+    assert "Excellent" in page_text(app)

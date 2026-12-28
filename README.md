@@ -18,14 +18,11 @@ Real-time prediction
 Educational support for fracture understanding
 
 2.Quiz Mode
-Interactive fracture identification quizzes
-Difficulty levels:
-Easy
-Medium
-Hard
-Timer-based assessment
+Choose who you are practising for: general medicine, orthopaedics (by body part) or dentistry
+Difficulty comes from the X-ray itself: size and clarity of the finding, and image quality. There is no timer
+After each answer: the doctors' outline, the AI's outline (bones only) and what to look for
 Score tracking system
-Practice using real X-ray images
+326 real X-rays with expert labels. Sources and grading method: [cases/SOURCES.md](cases/SOURCES.md)
 
 ## Upload classification
 
