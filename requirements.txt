@@ -1,6 +1,8 @@
-streamlit
+streamlit==1.57.0
 tensorflow==2.21.0
 keras==3.14.1
-numpy
-pillow
+numpy==2.3.5
+pillow==12.3.0
+pandas==3.0.3
 opencv-python-headless==4.13.0.92
+gspread==6.2.1

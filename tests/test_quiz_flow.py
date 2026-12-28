@@ -8,7 +8,7 @@ Run from the XLearnAI folder:
 What is covered (from the PR #2 review):
   * submitting an answer opens the review screen and logs the answer once
   * the logged response time is measured at submit, not after AI processing
-  * there is no time limit: a slow answer still counts
+  * all specialties and levels use a 30-second limit, with exact timeout logging
   * a round keeps to the chosen level, body part and specialty, with no repeats
   * harder levels really do contain smaller, fainter fractures
   * the dental quiz asks dental questions and never uses the bone AI
@@ -119,14 +119,43 @@ def test_response_time_excludes_ai_processing(app, monkeypatch):
     assert logged["seconds"] < 3.5, f"logged {logged['seconds']} s, AI time leaked into it"
 
 
-def test_no_time_limit(app):
-    app.session_state.question_start_time = time.time() - 600      # ten minutes later
+@pytest.mark.parametrize("specialty", list(case_library.SPECIALTIES))
+@pytest.mark.parametrize("level", case_library.LEVELS)
+def test_timeout_is_30_seconds_in_every_mode(app, monkeypatch, specialty, level):
+    monkeypatch.setenv("XLEARN_TEST_AI_FAIL", "99")
+    click(app, "Return")
+    click(app, "Quiz Mode")
+    app.selectbox[0].set_value(specialty).run()
+    app.radio[0].set_value(level).run()
+    click(app, "Start quiz")
+    assert app.session_state.specialty == specialty and app.session_state.level == level
+    app.session_state.question_start_time = time.time() - 31
     app.run()
-    assert app.session_state.quiz_phase == "question"
-    answer(app, app.session_state.case["answer"], confidence=3)
-    click(app, "Check answer")
+    assert not app.exception
+    assert app.session_state.quiz_phase == "review" and "Time's up" in page_text(app)
     logged = answers_logged(app)[0]
-    assert logged["correct"] is True and logged["seconds"] >= 600
+    assert logged["correct"] is False and logged["seconds"] == 30
+    assert logged["answered"] is False and logged["timed_out"] is True
+    assert logged["time_limit"] == 30 and logged["confidence"] is None
+    assert app.session_state.history[-1]["answer"] == "Time ran out"
+    app.run()
+    assert len(answers_logged(app)) == 1
+    click(app, "Next question")
+    assert app.session_state.quiz_phase == "question"
+    assert time.time() - app.session_state.question_start_time < 10
+
+
+def test_selecting_answer_does_not_reset_deadline_and_late_submit_is_not_scored(app, monkeypatch):
+    monkeypatch.setenv("XLEARN_TEST_AI_FAIL", "99")
+    start = app.session_state.question_start_time
+    answer(app, app.session_state.case["answer"], confidence=5)
+    assert app.session_state.question_start_time == start
+    app.session_state.question_start_time = time.time() - 31
+    click(app, "Check answer")
+    assert "Time's up" in page_text(app)
+    assert app.session_state.score == 0
+    logged = answers_logged(app)
+    assert len(logged) == 1 and logged[0]["answer"] is None
 
 
 def test_ai_failure_keeps_answer_and_retry_works(app, monkeypatch):

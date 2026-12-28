@@ -37,12 +37,21 @@ def region_mask(scores, threshold):
     return keep[labels]
 
 
-def locate(model, image):
+def predict_mask(model, image, return_scores=False):
+    """Return the thresholded mask in original-image coordinates."""
     field = model(letterbox(image)[None], training=False).numpy()[0,:,:,0]
     region = region_mask(field, 0.)
     if not region.any():
-        return None
-    mask = mask_at_size(region, image.size) >= .5
+        mask = np.zeros((image.height, image.width), dtype=bool)
+    else:
+        mask = mask_at_size(region, image.size) >= .5
+    if return_scores:
+        return mask, mask_at_size(field, image.size)
+    return mask
+
+
+def paint_mask(image, mask):
+    """Render an already predicted mask without running the model again."""
     if not mask.any():
         return None
     base = np.asarray(image.convert("RGB")).copy()
@@ -50,3 +59,7 @@ def locate(model, image):
     contours, _ = cv2.findContours(mask.astype("uint8"), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(base, contours, -1, (255,173,47), max(1,round(max(image.size)/550)))
     return Image.fromarray(base)
+
+
+def locate(model, image):
+    return paint_mask(image, predict_mask(model, image))

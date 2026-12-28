@@ -5,3 +5,6 @@ __pycache__/
 .venv/
 gradcam_check/
 .pytest_cache/
+logs/
+*service-account*.json
+*credentials*.json

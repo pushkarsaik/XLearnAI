@@ -24,3 +24,5 @@ Bone X-rays with casts, metalwork or two films side by side were left out becaus
 For fractures the outline model was not used in the grading. It marks an area on 85% of the easy fractures, 54% of the medium and 37% of the hard ones. Some of these images were in its training data, so read this as a check of the order of the levels, not as the model's accuracy.
 
 The grading is calculated from the image. A doctor has not reviewed it yet. `?admin=1` shows how often students get each level right.
+
+Every quiz question allows 30 seconds, for every specialty, body part and image-difficulty level. On timeout the question is recorded as unanswered and the review remains available.

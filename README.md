@@ -19,18 +19,30 @@ Educational support for fracture understanding
 
 2.Quiz Mode
 Choose who you are practising for: general medicine, orthopaedics (by body part) or dentistry
-Difficulty comes from the X-ray itself: size and clarity of the finding, and image quality. There is no timer
+Difficulty comes from the X-ray itself: size and clarity of the finding, and image quality. Every question has a 30-second timer across all specialties and difficulty levels
 After each answer: the doctors' outline, the AI's outline (bones only) and what to look for
 Score tracking system
 326 real X-rays with expert labels. Sources and grading method: [cases/SOURCES.md](cases/SOURCES.md)
+
+## Cloud deployment and feedback storage
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for Streamlit Community Cloud and private Google
+Sheets setup. Cloud mode stores feedback and anonymous usage events in separate
+tabs. Local development uses CSV files when cloud storage is not configured.
 
 ## Upload classification
 
 Doubt Solver evaluates the original view, rotations of 20 degrees in each direction, and a horizontal reflection of each view. A split decision at the 50% fracture-score threshold is reported as inconclusive. The displayed range measures disagreement across these six views. Grad-CAM explains the original view.
 
+### Where and why
+
+Doubt Solver describes one primary highlighted area by its position in the displayed image. When multiple components pass the threshold, the area with the strongest mean model response is displayed. Previews preserve full-image context without automatic enlarged crops or upscaling small uploads. Original-resolution PNG downloads retain the uploaded pixel dimensions and avoid lossy re-encoding. Left and right describe image coordinates, not the patient's side. The outline and the teaching section share one cached localization result per upload and checkpoint version. Selecting one area does not prove that it is a fracture or that no other injuries exist.
+
+The visual checklist covers bone-edge continuity, unexpected fracture lines and alignment, with a linked [Radiology Masterclass inspection guide](https://www.radiologymasterclass.co.uk/tutorials/musculoskeletal/principles/bones_joints_x-ray_page3). These are general teaching points, not verified findings in the uploaded image. The current models do not predict named bones, fracture types or individual radiographic signs. A missing outline supplies no location, and disagreements between the classifier and locator remain visible. This section appears only in Doubt Solver.
+
 ## Experimental fracture localization
 
-In Doubt Solver, upload an X-ray and select **Suspected fracture (experimental)**. The whole-image score and the segmentation overlay use independent models. The orange outline is an estimate. An empty overlay means no region passed the validation-selected threshold.
+In Doubt Solver, upload an X-ray and select **Highlighted area (experimental)**. The whole-image score and the segmentation overlay use independent models. The orange outline is an estimate. An empty overlay means no region passed the validation-selected threshold.
 
 The segmentation checkpoint uses a frozen ImageNet MobileNetV2 encoder and a decoder trained on expert fracture polygons from FracAtlas v1. Nearby numeric scan IDs were assigned to the same split in blocks of 12, and exact duplicate model inputs were removed. Patient-level independence is unverified. Training used 515 positive and 488 negative images. The decision threshold was selected on 614 separate validation images.
 

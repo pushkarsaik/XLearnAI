@@ -11,6 +11,7 @@ open the app with ?admin=1 to see the admin panel. Logging never raises, so it c
 """
 import csv
 import json
+import logging
 import os
 import threading
 import uuid
@@ -18,6 +19,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
+import sheet_storage
 
 LOG_DIR = os.environ.get("XLEARN_LOG_DIR", "logs")
 EVENTS_CSV = os.path.join(LOG_DIR, "events.csv")
@@ -42,8 +44,14 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _append(path, cols, row):
+def _append(path, cols, row, record_id=None):
     try:
+        config = sheet_storage.settings()
+        if config["backend"] == "google_sheets":
+            title = "events" if path == EVENTS_CSV else "feedback"
+            sheet_storage.configured_store(config).append(title, cols, row, record_id=record_id)
+            st.session_state["xl_storage_error"] = None
+            return True
         os.makedirs(LOG_DIR, exist_ok=True)
         with _lock:
             is_new = not os.path.exists(path)
@@ -52,8 +60,12 @@ def _append(path, cols, row):
                 if is_new:
                     writer.writeheader()
                 writer.writerow(row)
-    except Exception:
-        pass  # never break the app because of logging
+        st.session_state["xl_storage_error"] = None
+        return True
+    except Exception as error:
+        st.session_state["xl_storage_error"] = "Storage is unavailable. Check the Google Sheets configuration and access permissions."
+        logging.getLogger(__name__).warning("Storage write failed (%s)", type(error).__name__)
+        return False  # quiz flow continues, but a failed feedback save is not acknowledged
 
 
 def log_event(event, **detail):
@@ -95,12 +107,20 @@ def feedback_form():
         if None in (role, ease, learn, heat):
             st.warning("Please answer the role and all three rating questions.")
             return
-        _append(FEEDBACK_CSV, FEEDBACK_COLS, {
-            "timestamp": _now(), "session_id": session_id(),
+        fields = {
             "tester_role": role, "ease_of_use": ease, "learning_value": learn,
             "heatmap_clarity": heat, "confusing": confusing.strip(),
             "improve": improve.strip(),
-        })
+        }
+        pending = st.session_state.get("xl_feedback_submission")
+        if pending is None or pending["fields"] != fields:
+            pending = {"id": uuid.uuid4().hex, "fields": fields,
+                       "row": {"timestamp": _now(), "session_id": session_id(), **fields}}
+            st.session_state["xl_feedback_submission"] = pending
+        saved = _append(FEEDBACK_CSV, FEEDBACK_COLS, pending["row"], record_id=pending["id"])
+        if not saved:
+            st.error("Your feedback has not been confirmed as saved. Please submit again; your answers are kept in the form.")
+            return
         log_event("feedback_submitted")
         st.session_state["xl_fb_done"] = True
         st.rerun()
@@ -108,9 +128,20 @@ def feedback_form():
 
 def _read(path, cols):
     try:
+        config = sheet_storage.settings()
+        if config["backend"] == "google_sheets":
+            title = "events" if path == EVENTS_CSV else "feedback"
+            rows = sheet_storage.configured_store(config).read(title, cols)
+            return pd.DataFrame(rows).reindex(columns=list(cols) + ["record_id"]) if rows else pd.DataFrame(columns=cols)
         return pd.read_csv(path)
     except Exception:
+        st.session_state["xl_storage_error"] = "Stored data could not be loaded. Check the storage connection."
         return pd.DataFrame(columns=cols)
+
+
+def _boolean_mean(series):
+    """Google Sheets RAW values return as strings; local JSON returns booleans."""
+    return series.map(lambda value: {"true": 1., "false": 0.}.get(str(value).lower(), float("nan"))).mean()
 
 
 def admin_panel():
@@ -129,8 +160,16 @@ def admin_panel():
         if st.text_input("Password", type="password", key="xl_admin_pw") != secret:
             return
 
+        st.session_state["xl_storage_error"] = None
         ev = _read(EVENTS_CSV, EVENT_COLS)
         fb = _read(FEEDBACK_CSV, FEEDBACK_COLS)
+        if st.session_state.get("xl_storage_error"):
+            st.warning(st.session_state["xl_storage_error"])
+        try:
+            if sheet_storage.settings()["backend"] == "google_sheets":
+                st.caption("Storage: private Google Sheets (events and feedback tabs)")
+        except Exception:
+            pass
 
         st.metric("Sessions logged", ev["session_id"].nunique() if not ev.empty else 0)
         st.metric("Feedback responses", len(fb))
@@ -147,7 +186,7 @@ def admin_panel():
         if not qa.empty:
             d = pd.DataFrame(qa["detail"].apply(json.loads).tolist())
             if "correct" in d:
-                st.metric("Quiz accuracy", f"{d['correct'].astype(float).mean():.0%}")
+                st.metric("Quiz accuracy", f"{_boolean_mean(d['correct']):.0%}")
             if "correct" in d and "case" in d:      # image-graded quiz only
                 graded = d[d["case"].notna()]
                 levels = graded.groupby("difficulty")["correct"].agg(["count", "mean"])
@@ -156,7 +195,7 @@ def admin_panel():
                 st.write("Correct answers by level (easy should be highest)")
                 st.table(levels.rename(columns={"count": "Answers", "mean": "Correct"}))
             if "ai_agreed" in d:
-                st.metric("Student-AI agreement", f"{d['ai_agreed'].astype(float).mean():.0%}")
+                st.metric("Student-AI agreement", f"{_boolean_mean(d['ai_agreed']):.0%}")
 
         st.download_button("Download events.csv", ev.to_csv(index=False).encode(),
                            "events.csv", "text/csv")
