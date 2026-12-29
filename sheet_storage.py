@@ -37,7 +37,7 @@ class SheetStore:
             header = tab.row_values(1)
             if not header:
                 tab.update(range_name="A1", values=[expected], value_input_option="RAW")
-            elif header != expected:
+            elif header[:len(expected)] != expected or len(set(header)) != len(header):
                 raise ValueError("Worksheet columns do not match the configured schema")
             self.tabs[title] = tab
         return self.tabs[title]

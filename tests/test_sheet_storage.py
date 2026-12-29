@@ -69,6 +69,17 @@ def test_mismatched_headers_are_rejected_without_overwriting_data():
     assert tab.rows == [["existing", "columns"]]
 
 
+def test_historical_metadata_columns_preserve_live_feedback_writes():
+    tab = Tab(["timestamp", "comment", "record_id", "source", "data_notes"])
+    store = sheet_storage.SheetStore(Book(tab))
+    store.append("feedback", ["timestamp", "comment"],
+                 {"timestamp": "2026-12-28T10:00:00+00:00", "comment": "New response"},
+                 record_id="live-id")
+    assert tab.rows[1] == ["2026-12-28T15:30:00+05:30", "New response", "live-id"]
+    assert tab.rows[0][-2:] == ["source", "data_notes"]
+    assert store.read("feedback", ["timestamp", "comment"])[0]["record_id"] == "live-id"
+
+
 def test_cloud_failure_is_not_reported_as_saved_or_silently_written_locally(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(feedback.st, "session_state", {})
     monkeypatch.setattr(feedback.sheet_storage, "settings", lambda: {"backend": "google_sheets"})
