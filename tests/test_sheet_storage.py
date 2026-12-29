@@ -113,7 +113,7 @@ def test_failed_feedback_form_can_retry_same_submission(tmp_path, monkeypatch):
 
     monkeypatch.setattr(feedback.sheet_storage, "configured_store", connect)
     at = AppTest.from_string("from feedback import feedback_form\nfeedback_form()", default_timeout=20).run()
-    at.selectbox[0].set_value("Engineering student")
+    at.selectbox[0].set_value("Dental student")
     for radio in at.radio:
         radio.set_value(4)
     at.text_area[0].set_value("Test comment")

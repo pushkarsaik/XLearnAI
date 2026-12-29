@@ -92,7 +92,7 @@ def feedback_form():
     with st.form("xl_feedback_form"):
         role = st.selectbox(
             "I am a...",
-            ["Medical / allied health student", "Engineering student",
+            ["Medical / allied health student", "Dental student",
              "Doctor / radiographer / faculty", "Other"],
             index=None, placeholder="Select one",
         )
